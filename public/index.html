@@ -460,8 +460,10 @@
         updateUnreadTitle();
     });
     socket.on('chat_deleted', (jid) => {
+        const resolvedJid = resolveLocalChatJid(jid);
+        delete chatData[resolvedJid];
         delete chatData[jid];
-        if(currentJid === jid) {
+        if(currentJid === jid || currentJid === resolvedJid) {
             currentJid = null;
             localStorage.removeItem('zap_current_jid');
             document.getElementById('messages').innerHTML = '';
