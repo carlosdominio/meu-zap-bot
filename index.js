@@ -1418,24 +1418,41 @@ io.on('connection', (socket) => {
 
     socket.on('pin_chat', async (data) => {
         try {
-            if (sock && data.jid) {
-                const chats = db.get('chats').value() || {};
-                const jid = findExistingChatJid(data.jid, chats);
-                const pinState = data.unpin ? false : true;
-                await sock.chatModify({ pin: pinState }, jid);
-                console.log(pinState ? `📌 Conversa fixada: ${jid}` : `📍 Conversa desfixada: ${jid}`);
-                
-                // Salvar o estado no banco e notificar a UI
-                if (db) {
-                    if (chats[jid]) {
-                        chats[jid].isPinned = pinState;
+            if (!data || !data.jid) return;
+            const chats = db ? (db.get('chats').value() || {}) : {};
+            const jid = findExistingChatJid(data.jid, chats);
+            const pinState = data.unpin ? false : true;
+
+            // 1. Atualização e broadcast imediatos (0ms de atraso para o painel)
+            if (db && chats[jid]) {
+                chats[jid].isPinned = pinState;
+                await db.set('chats', chats).write();
+                io.emit('chat_renamed', { jid: jid, name: chats[jid].name, isPinned: pinState });
+            }
+
+            console.log(pinState ? `📌 Conversa fixada no painel: ${jid}` : `📍 Conversa desfixada no painel: ${jid}`);
+
+            // 2. Sincronização assíncrona com o WhatsApp em segundo plano
+            if (sock && statusConexao === 'CONECTADO') {
+                const sendingJid = getSendingJid(jid);
+                sock.chatModify({ pin: pinState }, sendingJid).then(() => {
+                    console.log(`✅ [WhatsApp] Sincronização de fixação confirmada para ${sendingJid}`);
+                }).catch(async (error) => {
+                    console.error('❌ Erro ao modificar fixação no WhatsApp:', error.message);
+                    // Se falhar no WhatsApp (ex: limite de 3 conversas fixadas atingido)
+                    if (db && chats[jid]) {
+                        chats[jid].isPinned = !pinState;
                         await db.set('chats', chats).write();
-                        io.emit('chat_renamed', { jid: jid, name: chats[jid].name, isPinned: pinState });
+                        io.emit('chat_renamed', { jid: jid, name: chats[jid].name, isPinned: !pinState });
                     }
-                }
+                    socket.emit('pin_error', { 
+                        jid, 
+                        message: 'Aviso: O WhatsApp permite no máximo 3 conversas fixadas ao mesmo tempo.' 
+                    });
+                });
             }
         } catch (error) {
-            console.error('❌ Erro ao modificar fixação da conversa:', error.message);
+            console.error('❌ Erro ao processar pin_chat:', error.message);
         }
     });
 

@@ -525,6 +525,14 @@
         }
     });
 
+    socket.on('pin_error', (data) => {
+        if (data && data.jid && chatData[data.jid]) {
+            chatData[data.jid].isPinned = false;
+            updateChatList();
+        }
+        showToast(data?.message || 'Aviso: Não foi possível sincronizar a fixação no WhatsApp.', 'warning');
+    });
+
     socket.on('status_atendimento', (data) => {
         if (chatData[data.jid]) {
             chatData[data.jid].atendimentoManual = data.atendimentoManual;
@@ -907,7 +915,16 @@
         document.getElementById('pin-modal-text').innerText = unpin ? 'Deseja remover esta conversa do topo do WhatsApp?' : 'Deseja fixar essa conversa no topo do WhatsApp?';
         document.getElementById('modal-confirm-pin').style.display = 'flex';
         document.getElementById('btn-modal-confirm-pin').onclick = () => {
-            if (jidToPin) socket.emit('pin_chat', { jid: jidToPin, unpin: isUnpinAction });
+            if (jidToPin) {
+                const targetPinState = !isUnpinAction;
+                // Atualização otimista imediata na tela (0ms de atraso percebido)
+                if (chatData[jidToPin]) {
+                    chatData[jidToPin].isPinned = targetPinState;
+                    updateChatList();
+                }
+                socket.emit('pin_chat', { jid: jidToPin, unpin: isUnpinAction });
+                showToast(targetPinState ? 'Conversa fixada no topo!' : 'Conversa desfixada do topo!', 'success');
+            }
             closePinModal();
         };
     }
