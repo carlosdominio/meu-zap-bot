@@ -12,15 +12,40 @@ const { exec } = require('child_process');
 const { Pool } = require('pg');
 const pgPool = process.env.DATABASE_URL ? new Pool({
     connectionString: process.env.DATABASE_URL,
-    ssl: { rejectUnauthorized: false }
+    ssl: { rejectUnauthorized: false },
+    max: 5,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000
 }) : null;
 
+if (pgPool) {
+    pgPool.on('error', (err) => {
+        console.error('❌ [PostgreSQL Pool] Erro em conexão ociosa:', err.message);
+    });
+}
+
+let baileysModulePromise = null;
+function getBaileysModule() {
+    if (!baileysModulePromise) {
+        baileysModulePromise = import('@whiskeysockets/baileys');
+    }
+    return baileysModulePromise;
+}
+
+/** Runs lazy async task factories in bounded concurrent batches to avoid pool spikes. */
+async function runInBatches(taskFactories, batchSize = 10) {
+    for (let i = 0; i < taskFactories.length; i += batchSize) {
+        await Promise.all(taskFactories.slice(i, i + batchSize).map(fn => fn()));
+    }
+}
+
 async function usePostgresAuthState() {
-    const { initAuthCreds, BufferJSON, proto } = await import('@whiskeysockets/baileys');
+    const baileys = await getBaileysModule();
+    const { initAuthCreds, BufferJSON, proto } = baileys;
 
     // Fallback para arquivo local se DATABASE_URL não estiver configurada
     if (!pgPool) {
-        const { useMultiFileAuthState } = await import('@whiskeysockets/baileys');
+        const { useMultiFileAuthState } = baileys;
         console.log('⚠️ [Auth] DATABASE_URL não configurada. Usando auth_info_baileys local.');
         return useMultiFileAuthState('auth_info_baileys');
     }
@@ -65,24 +90,24 @@ async function usePostgresAuthState() {
         keys: {
             get: async (type, ids) => {
                 const data = {};
-                await Promise.all(ids.map(async (id) => {
+                await runInBatches(ids.map((id) => async () => {
                     let value = await readData(`${type}-${id}`);
                     if (type === 'app-state-sync-key' && value) {
                         value = proto.Message.AppStateSyncKeyData.fromObject(value);
                     }
                     data[id] = value;
-                }));
+                }), 20);
                 return data;
             },
             set: async (data) => {
-                const tasks = [];
+                const taskFactories = [];
                 for (const category in data) {
                     for (const id in data[category]) {
                         const value = data[category][id];
-                        tasks.push(value ? writeData(`${category}-${id}`, value) : removeData(`${category}-${id}`));
+                        taskFactories.push(() => (value ? writeData(`${category}-${id}`, value) : removeData(`${category}-${id}`)));
                     }
                 }
-                await Promise.all(tasks);
+                await runInBatches(taskFactories, 10);
             }
         }
     };
@@ -161,7 +186,8 @@ let db;
 async function initDB() {
     db = await low(adapter);
     await db.defaults({ chats: {}, pedidoIdToJid: {}, settings: { caixaFechado: 'aberto' }, lastNotifications: {}, surveysSent: {}, phoneToLid: {}, lidToPhone: {} }).write();
-    console.log('✅ Banco de dados pronto (PostgreSQL)');
+    await migrateInlineImagesToFiles();
+    console.log(pgPool ? '✅ Banco de dados pronto (PostgreSQL)' : '⚠️ Banco de dados pronto (db.json local - DATABASE_URL não configurada)');
 }
 
 const app = express();
@@ -258,7 +284,7 @@ app.post('/api/chats/:jid/hide', async (req, res) => {
     }
 });
 
-app.get('/api/chats/:jid/messages', (req, res) => {
+app.get('/api/chats/:jid/messages', async (req, res) => {
     if (!db) return res.status(500).json({ error: 'DB não inicializado' });
     const rawJid = req.params.jid;
     const chats = db.get('chats').value() || {};
@@ -268,7 +294,7 @@ app.get('/api/chats/:jid/messages', (req, res) => {
     
     // Zera contador de não lidas ao abrir a conversa no admin
     chat.unreadCount = 0;
-    db.set('chats', chats).write();
+    await db.set('chats', chats).write();
     io.emit('status_atendimento', { jid, atendimentoManual: !!chat.atendimentoManual, unreadCount: 0 });
 
     res.json(chat.messages || []);
@@ -348,7 +374,7 @@ app.post('/api/send-message', async (req, res) => {
             text,
             fromMe: true,
             time: getFormattedTime(),
-            sender: sock.user.id,
+            sender: getBotSenderId(),
             pushName: 'Admin'
         };
 
@@ -363,7 +389,7 @@ app.post('/api/send-message', async (req, res) => {
 
         res.json({ success: true, message: msgObj });
     } catch (e) {
-        console.error(`Erro ao enviar mensagem pelo admin para ${jid}:`, e.message);
+        console.error(`Erro ao enviar mensagem pelo admin para ${rawJid}:`, e.message);
         res.status(500).json({ error: e.message });
     }
 });
@@ -388,6 +414,108 @@ app.post('/api/chats/:jid/toggle-human', async (req, res) => {
 
 const INACTIVITY_THRESHOLD = 15 * 60 * 1000; // 15 minutos
 const CHAT_EXPIRY_THRESHOLD = 24 * 60 * 60 * 1000; // 24 horas
+const MEDIA_DIR = path.join(__dirname, 'public', 'media');
+const MAX_AUX_MAP_ENTRIES = 1000;
+const MAX_LID_MAP_ENTRIES = 2000;
+
+function getBotSenderId() {
+    return sock?.user?.id || '';
+}
+
+function sanitizeFileId(rawId) {
+    return String(rawId || Date.now()).replace(/[^a-zA-Z0-9._-]/g, '');
+}
+
+/** Writes a binary media buffer under public/media and returns its HTTP path. */
+function persistMediaBuffer(buffer, fileName) {
+    if (!fs.existsSync(MEDIA_DIR)) fs.mkdirSync(MEDIA_DIR, { recursive: true });
+    fs.writeFileSync(path.join(MEDIA_DIR, fileName), buffer);
+    return `/media/${fileName}`;
+}
+
+/** Extracts the image buffer and normalized extension from a data:image base64 URL. */
+function parseBase64Image(dataUrl) {
+    const match = String(dataUrl || '').match(/^data:image\/([a-zA-Z0-9+.-]+);base64,/);
+    let ext = match ? match[1].toLowerCase() : 'jpg';
+    if (ext === 'jpeg') ext = 'jpg';
+    if (!['jpg', 'png', 'webp', 'gif'].includes(ext)) ext = 'jpg';
+    const base64Data = String(dataUrl || '').split(';base64,').pop();
+    const buffer = Buffer.from(base64Data, 'base64');
+    return { buffer, ext };
+}
+
+/** Decodes a data:image/... base64 URL to a file in public/media to keep DB memory small. */
+function persistBase64Image(dataUrl, rawId) {
+    const { buffer, ext } = parseBase64Image(dataUrl);
+    const imageUrl = persistMediaBuffer(buffer, `img-${sanitizeFileId(rawId)}.${ext}`);
+    return { buffer, imageUrl };
+}
+
+/** Moves any legacy inline data:image/... strings stored inside chats out to public/media files. */
+async function migrateInlineImagesToFiles() {
+    if (!db) return 0;
+    const chats = db.get('chats').value() || {};
+    let migrated = 0;
+    for (const jid in chats) {
+        const msgs = chats[jid]?.messages;
+        if (!Array.isArray(msgs)) continue;
+        for (const msg of msgs) {
+            if (msg && typeof msg.imageUrl === 'string' && msg.imageUrl.startsWith('data:image/')) {
+                try {
+                    const { imageUrl } = persistBase64Image(msg.imageUrl, msg.id || `${Date.now()}-${migrated}`);
+                    msg.imageUrl = imageUrl;
+                    migrated += 1;
+                } catch (_) {}
+            }
+        }
+    }
+    if (migrated > 0) {
+        await db.set('chats', chats).write();
+        console.log(`🖼️ [Cleanup] ${migrated} imagem(ns) inline migrada(s) para arquivos em disco.`);
+    }
+    return migrated;
+}
+
+/** Caps map object size by trimming the earliest keys when it exceeds maxKeys. */
+function pruneMapEntries(mapObj, maxKeys) {
+    if (!mapObj || typeof mapObj !== 'object') return false;
+    const keys = Object.keys(mapObj);
+    if (keys.length <= maxKeys) return false;
+    for (const key of keys.slice(0, keys.length - maxKeys)) {
+        delete mapObj[key];
+    }
+    return true;
+}
+
+/** Removes media files older than 24h that are no longer referenced by remaining chats. */
+function cleanupOldMediaFiles(chats) {
+    if (!fs.existsSync(MEDIA_DIR)) return 0;
+    const activeMedia = new Set();
+    for (const jid in chats) {
+        const msgs = chats[jid]?.messages;
+        if (!Array.isArray(msgs)) continue;
+        for (const msg of msgs) {
+            if (typeof msg?.imageUrl === 'string' && msg.imageUrl.startsWith('/media/')) activeMedia.add(msg.imageUrl);
+            if (typeof msg?.audioUrl === 'string' && msg.audioUrl.startsWith('/media/')) activeMedia.add(msg.audioUrl);
+        }
+    }
+
+    const now = Date.now();
+    let removed = 0;
+    for (const fileName of fs.readdirSync(MEDIA_DIR)) {
+        const mediaPath = `/media/${fileName}`;
+        if (activeMedia.has(mediaPath)) continue;
+        try {
+            const fullPath = path.join(MEDIA_DIR, fileName);
+            const stat = fs.statSync(fullPath);
+            if (stat.isFile() && (now - stat.mtimeMs) >= CHAT_EXPIRY_THRESHOLD) {
+                fs.unlinkSync(fullPath);
+                removed += 1;
+            }
+        } catch (_) {}
+    }
+    return removed;
+}
 
 async function cleanupOldChats() {
     if (!db) return;
@@ -411,6 +539,25 @@ async function cleanupOldChats() {
 
     if (changed) {
         await db.set('chats', { ...chats }).write();
+    }
+
+    const boundedMaps = [
+        ['pedidoIdToJid', MAX_AUX_MAP_ENTRIES],
+        ['lastNotifications', MAX_AUX_MAP_ENTRIES],
+        ['surveysSent', MAX_AUX_MAP_ENTRIES],
+        ['phoneToLid', MAX_LID_MAP_ENTRIES],
+        ['lidToPhone', MAX_LID_MAP_ENTRIES]
+    ];
+    for (const [key, maxEntries] of boundedMaps) {
+        const mapVal = db.get(key).value();
+        if (mapVal && pruneMapEntries(mapVal, maxEntries)) {
+            await db.set(key, mapVal).write();
+        }
+    }
+
+    const removedMedia = cleanupOldMediaFiles(chats);
+    if (removedMedia > 0) {
+        console.log(`🧹 [Cleanup] ${removedMedia} arquivo(s) de mídia expirado(s) removido(s).`);
     }
 }
 
@@ -440,7 +587,7 @@ async function checkInactivity() {
                     text: timeoutMsg, 
                     fromMe: true, 
                     time: getFormattedTime(), 
-                    sender: sock.user.id, 
+                    sender: getBotSenderId(), 
                     pushName: 'Robô 🤖' 
                 };
                 // Atualiza o histórico local
@@ -469,7 +616,7 @@ async function checkInactivity() {
                     text: menuTimeoutMsg, 
                     fromMe: true, 
                     time: getFormattedTime(), 
-                    sender: sock.user.id, 
+                    sender: getBotSenderId(), 
                     pushName: 'Robô 🤖' 
                 };
                 if (!chat.messages) chat.messages = [];
@@ -703,7 +850,7 @@ app.post('/api/notify-delivery', async (req, res) => {
                 const forceDeliveryMsg = `Olá, ${clientName}! 👋\n\n🔔 ATUALIZAÇÃO DO PEDIDO #${pedidoId}\n\nInformamos que seu pedido foi ENTREGUE! 🎉\nEsperamos que aproveite muito. Bom apetite! 😋🥤\n\nAtenciosamente,\nEquipe GuGA Bebidas 🍻`;
                 await sendHumanizedMessage(targetJid, { text: forceDeliveryMsg });
 
-                const dObj = { id: 'f-' + Date.now(), text: forceDeliveryMsg, fromMe: true, time: getFormattedTime(), sender: sock.user.id, pushName: 'Robô 🤖' };
+                const dObj = { id: 'f-' + Date.now(), text: forceDeliveryMsg, fromMe: true, time: getFormattedTime(), sender: getBotSenderId(), pushName: 'Robô 🤖' };
                 await saveMessage(targetJid, dObj, 'Robo');
                 io.emit('new_msg', { jid: targetJid, ...dObj });
 
@@ -733,7 +880,7 @@ app.post('/api/notify-delivery', async (req, res) => {
             await db.set('lastNotifications', lastNotifCategory).write();
         }
 
-        const rObj = { id: s.key.id, text: message, fromMe: true, time: getFormattedTime(), sender: sock.user.id, pushName: 'Robô 🤖' };
+        const rObj = { id: s?.key?.id || ('deliv-' + Date.now()), text: message, fromMe: true, time: getFormattedTime(), sender: getBotSenderId(), pushName: 'Robô 🤖' };
         await saveMessage(targetJid, rObj, 'Robo');
         io.emit('new_msg', { jid: targetJid, ...rObj });
         console.log(`✅ [Delivery] Mensagem enviada com sucesso para Pedido #${pedidoId}`);
@@ -784,7 +931,7 @@ app.post('/api/notify-delivery', async (req, res) => {
                                 await db.set('chats', chatsDB).write();
                             }
                         }
-                        const rObj2 = { id: s2.key.id, text: surveyMessage, fromMe: true, time: getFormattedTime(), sender: sock.user.id, pushName: 'Robô 🤖' };
+                        const rObj2 = { id: s2?.key?.id || ('surv-' + Date.now()), text: surveyMessage, fromMe: true, time: getFormattedTime(), sender: getBotSenderId(), pushName: 'Robô 🤖' };
                         await saveMessage(targetJid, rObj2, 'Robo');
                         io.emit('new_msg', { jid: targetJid, ...rObj2 });
                         console.log(`✅ [Survey] Pesquisa enviada para Pedido #${pedidoId}`);
@@ -1286,35 +1433,70 @@ io.on('connection', (socket) => {
     });
 
     socket.on('send_image', async (data) => {
-        let jid = data.number;
-        if (!jid.includes('@')) jid = jid.replace(/\D/g, '') + '@s.whatsapp.net';
-        const targetJid = findExistingChatJid(jid, db.get('chats').value() || {});
+        try {
+            if (!data?.number || !data?.image) return;
+            if (!sock || statusConexao !== 'CONECTADO') {
+                return socket.emit('send_error', { error: 'WhatsApp desconectado' });
+            }
+            let jid = data.number;
+            if (!jid.includes('@')) jid = jid.replace(/\D/g, '') + '@s.whatsapp.net';
+            const targetJid = findExistingChatJid(jid, db?.get('chats')?.value() || {});
 
-        const buffer = Buffer.from(data.image.split(';base64,').pop(), 'base64');
-        const s = await sendHumanizedMessage(jid, { image: buffer });
-        const rObj = { id: s.key.id, text: '🖼️ Imagem', fromMe: true, time: getFormattedTime(), sender: sock.user.id, pushName: "Robô 🤖", imageUrl: data.image };
-        await saveMessage(targetJid, rObj, "Robo");
-        io.emit('new_msg', { jid: targetJid, ...rObj });
+            const { buffer, ext } = parseBase64Image(data.image);
+            const s = await sendHumanizedMessage(jid, { image: buffer });
+            if (!s) return;
+            const msgId = s?.key?.id || `sent-${Date.now()}`;
+            const imageUrl = persistMediaBuffer(buffer, `img-sent-${sanitizeFileId(msgId)}.${ext}`);
+            const rObj = {
+                id: msgId,
+                text: '🖼️ Imagem',
+                fromMe: true,
+                time: getFormattedTime(),
+                sender: getBotSenderId(),
+                pushName: "Robô 🤖",
+                imageUrl,
+                timestamp: Date.now()
+            };
+            if (db) await saveMessage(targetJid, rObj, "Robo");
+            io.emit('new_msg', { jid: targetJid, ...rObj });
+        } catch (err) {
+            console.error('❌ [WhatsApp] Erro ao enviar imagem:', err.message);
+            socket.emit('send_error', { error: err.message });
+        }
     });
 
     socket.on('send_audio', async (data) => {
-        let jid = data.number;
-        if (!jid.includes('@')) jid = jid.replace(/\D/g, '') + '@s.whatsapp.net';
-        const targetJid = findExistingChatJid(jid, db.get('chats').value() || {});
+        try {
+            if (!data?.number || !data?.audio) return;
+            if (!sock || statusConexao !== 'CONECTADO') {
+                return socket.emit('send_error', { error: 'WhatsApp desconectado' });
+            }
+            let jid = data.number;
+            if (!jid.includes('@')) jid = jid.replace(/\D/g, '') + '@s.whatsapp.net';
+            const targetJid = findExistingChatJid(jid, db?.get('chats')?.value() || {});
 
-        const buffer = Buffer.from(data.audio.split(';base64,').pop(), 'base64');
-        const s = await sendHumanizedMessage(jid, { audio: buffer, mimetype: 'audio/ogg; codecs=opus', ptt: true });
-        
-        // Salva localmente para poder tocar no painel
-        const mediaDir = path.join(__dirname, 'public', 'media');
-        if (!fs.existsSync(mediaDir)) fs.mkdirSync(mediaDir, { recursive: true });
-        const fileName = `audio-sent-${s.key.id || Date.now()}.ogg`;
-        fs.writeFileSync(path.join(mediaDir, fileName), buffer);
-        const audioUrl = `/media/${fileName}`;
+            const buffer = Buffer.from(data.audio.split(';base64,').pop(), 'base64');
+            const s = await sendHumanizedMessage(jid, { audio: buffer, mimetype: 'audio/ogg; codecs=opus', ptt: true });
+            if (!s) return;
+            const msgId = s?.key?.id || `sent-${Date.now()}`;
+            const audioUrl = persistMediaBuffer(buffer, `audio-sent-${sanitizeFileId(msgId)}.ogg`);
 
-        const rObj = { id: s.key.id || `sent-${Date.now()}`, text: '🎵 Áudio', fromMe: true, time: getFormattedTime(), sender: sock.user.id, pushName: "Robô 🤖", audioUrl };
-        await saveMessage(targetJid, rObj, "Robo");
-        io.emit('new_msg', { jid: targetJid, ...rObj });
+            const rObj = {
+                id: msgId,
+                text: '🎵 Áudio',
+                fromMe: true,
+                time: getFormattedTime(),
+                sender: getBotSenderId(),
+                pushName: "Robô 🤖",
+                audioUrl,
+                timestamp: Date.now()
+            };
+            if (db) await saveMessage(targetJid, rObj, "Robo");
+            io.emit('new_msg', { jid: targetJid, ...rObj });
+        } catch (err) {
+            console.error('❌ [WhatsApp] Erro ao enviar áudio:', err.message);
+            socket.emit('send_error', { error: err.message });
+        }
     });
 
     socket.on('delete_msg', async (data) => {
@@ -1486,73 +1668,197 @@ io.on('connection', (socket) => {
     });
 });
 
+const WA_VERSION_CACHE_TTL_MS = 60 * 60 * 1000;
+const RECONNECT_MIN_DELAY_MS = 3000;
+const RECONNECT_MAX_DELAY_MS = 60000;
+let cachedWaVersion = null;
+let cachedWaVersionAt = 0;
+let forceWaVersionRefresh = false;
+let isConnectingWhatsApp = false;
+let reconnectTimer = null;
+let reconnectAttempt = 0;
+let activeSocketToken = 0;
+
+/** Resolves the live WhatsApp Web client version with Baileys/built-in fallbacks. */
+async function resolveWhatsAppVersion(baileysMod, forceRefresh = false) {
+    const now = Date.now();
+    if (!forceRefresh && cachedWaVersion && (now - cachedWaVersionAt) < WA_VERSION_CACHE_TTL_MS) {
+        return cachedWaVersion;
+    }
+
+    const fallbackVersion = baileysMod.DEFAULT_CONNECTION_CONFIG?.version || [2, 3000, 1056491763];
+
+    if (typeof baileysMod.fetchLatestWaWebVersion === 'function') {
+        try {
+            const res = await baileysMod.fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8000) });
+            if (res?.isLatest && Array.isArray(res.version)) {
+                cachedWaVersion = res.version;
+                cachedWaVersionAt = Date.now();
+                console.log(`🌐 [WhatsApp] Versão WA Web obtida: ${res.version.join('.')}`);
+                return cachedWaVersion;
+            }
+            if (res?.error) {
+                console.warn('⚠️ [WhatsApp] Falha ao buscar versão WA Web:', res.error?.message || String(res.error));
+            }
+        } catch (err) {
+            console.warn('⚠️ [WhatsApp] Erro ao consultar versão WA Web:', err.message);
+        }
+    }
+
+    if (typeof baileysMod.fetchLatestBaileysVersion === 'function') {
+        try {
+            const res = await baileysMod.fetchLatestBaileysVersion({ signal: AbortSignal.timeout(8000) });
+            if (Array.isArray(res?.version)) {
+                cachedWaVersion = res.version;
+                cachedWaVersionAt = Date.now();
+                console.log(`📦 [WhatsApp] Usando versão Baileys (${res.isLatest ? 'latest' : 'fallback'}): ${res.version.join('.')}`);
+                return cachedWaVersion;
+            }
+        } catch (err) {
+            console.warn('⚠️ [WhatsApp] Erro em fetchLatestBaileysVersion:', err.message);
+        }
+    }
+
+    cachedWaVersion = fallbackVersion;
+    cachedWaVersionAt = Date.now();
+    console.log(`📦 [WhatsApp] Usando versão padrão embutida: ${fallbackVersion.join('.')}`);
+    return fallbackVersion;
+}
+
+/** Computes bounded exponential backoff delay (ms) between reconnect attempts. */
+function calculateReconnectDelay(attempt, reason) {
+    const step = Math.max(0, attempt - 1);
+    const baseDelay = reason === 405 ? 5000 : RECONNECT_MIN_DELAY_MS;
+    return Math.min(RECONNECT_MAX_DELAY_MS, baseDelay * Math.pow(2, Math.min(step, 5)));
+}
+
+async function destroyCurrentSocket() {
+    const oldSock = sock;
+    sock = null;
+    if (!oldSock) return;
+    for (const evName of ['connection.update', 'creds.update', 'messages.upsert', 'contacts.upsert', 'contacts.update']) {
+        try { oldSock.ev?.removeAllListeners?.(evName); } catch (_) {}
+    }
+    try {
+        if (typeof oldSock.destroy === 'function') {
+            await oldSock.destroy();
+        } else if (typeof oldSock.end === 'function') {
+            await oldSock.end();
+        }
+    } catch (_) {}
+}
+
+function scheduleReconnect(delayMs) {
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectToWhatsApp().catch((err) => {
+            console.error('❌ [WhatsApp] Erro ao reconectar:', err.message);
+        });
+    }, delayMs);
+}
+
 async function connectToWhatsApp() {
-    const { default: makeWASocket, DisconnectReason, Browsers, fetchLatestBaileysVersion } = await import('@whiskeysockets/baileys');
-    const { version } = await fetchLatestBaileysVersion();
-    const { state, saveCreds } = await usePostgresAuthState();
-    
-    sock = makeWASocket({ 
-        version,
-        auth: state, 
-        logger: pino({ level: 'error' }), 
-        browser: Browsers.appropriate('Painel Zap')
-    });
+    if (isConnectingWhatsApp) return;
+    isConnectingWhatsApp = true;
+    const socketToken = ++activeSocketToken;
 
-    sock.ev.on('creds.update', saveCreds);
+    try {
+        await destroyCurrentSocket();
+        const baileysMod = await getBaileysModule();
+        const { default: makeWASocket, DisconnectReason, Browsers } = baileysMod;
+        const version = await resolveWhatsAppVersion(baileysMod, forceWaVersionRefresh);
+        forceWaVersionRefresh = false;
+        const { state, saveCreds } = await usePostgresAuthState();
 
-    sock.ev.on('connection.update', async (update) => {
-        const { connection, lastDisconnect, qr } = update;
-        if (qr) {
-            console.log('📸 [WhatsApp] Novo QR Code gerado!');
-            qrcodeTerminal.generate(qr, { small: true });
-            QRCode.toDataURL(qr).then(url => { lastQr = url; io.emit('qr', url); });
-            statusConexao = "AGUARDANDO QR";
-            io.emit('status', { status: statusConexao });
-        }
-        if (connection === 'open') {
-            statusConexao = "CONECTADO";
-            lastQr = null;
-            io.emit('status', { status: statusConexao });
-            console.log('✅ Bot CONECTADO e Pronto!');
-        }
-        if (connection === 'close') {
-            const reason = lastDisconnect?.error?.output?.statusCode;
-            console.log('❌ Conexão fechada. Motivo:', reason);
-            const shouldReconnect = reason !== DisconnectReason.loggedOut;
-            if (shouldReconnect) {
-                setTimeout(connectToWhatsApp, 5000);
-            } else {
-                clearPostgresSession().finally(() => {
-                    if (fs.existsSync('auth_info_baileys')) fs.rmSync('auth_info_baileys', { recursive: true, force: true });
-                    setTimeout(connectToWhatsApp, 2000);
-                });
+        const currentSock = makeWASocket({
+            version,
+            auth: state,
+            logger: pino({ level: 'error' }),
+            browser: Browsers.appropriate('Painel Zap'),
+            syncFullHistory: false
+        });
+        sock = currentSock;
+
+        currentSock.ev.on('creds.update', saveCreds);
+
+        currentSock.ev.on('connection.update', async (update) => {
+            if (socketToken !== activeSocketToken) return;
+            const { connection, lastDisconnect, qr } = update;
+            if (qr) {
+                console.log('📸 [WhatsApp] Novo QR Code gerado!');
+                qrcodeTerminal.generate(qr, { small: true });
+                QRCode.toDataURL(qr).then(url => { lastQr = url; io.emit('qr', url); }).catch(() => {});
+                statusConexao = "AGUARDANDO QR";
+                io.emit('status', { status: statusConexao });
             }
-            statusConexao = "DESCONECTADO";
-            io.emit('status', { status: statusConexao });
-        }
-    });
-
-    sock.ev.on('contacts.upsert', async (contacts) => {
-        console.log(`🔎 [DEBUG] contacts.upsert disparado:`, JSON.stringify(contacts, null, 2));
-    });
-
-    sock.ev.on('contacts.update', async (contacts) => {
-        console.log(`🔎 [DEBUG] contacts.update disparado:`, JSON.stringify(contacts, null, 2));
-    });
-
-    sock.ev.on('messages.upsert', async (m) => {
-        const msg = m.messages[0];
-        if (!msg.message) return;
-        const rawJid = msg.key.remoteJid;
-        
-        if (rawJid.includes('@lid')) {
-            console.log(`🔎 [DEBUG] Recebido de um LID:`, JSON.stringify(msg, null, 2));
-            const altJid = msg.key.remoteJidAlt || msg.key.participantAlt;
-            if (altJid && altJid.includes('@s.whatsapp.net')) {
-                console.log(`🔎 [DEBUG] LID ${rawJid} mapeado para ${altJid} automaticamente!`);
-                await saveJidMapping(altJid, rawJid);
+            if (connection === 'open') {
+                reconnectAttempt = 0;
+                forceWaVersionRefresh = false;
+                statusConexao = "CONECTADO";
+                lastQr = null;
+                io.emit('status', { status: statusConexao });
+                console.log('✅ Bot CONECTADO e Pronto!');
             }
-        }
+            if (connection === 'close') {
+                const reason = lastDisconnect?.error?.output?.statusCode || lastDisconnect?.error?.statusCode;
+                console.log('❌ Conexão fechada. Motivo:', reason, lastDisconnect?.error?.message ? `(${lastDisconnect.error.message})` : '');
+                if (sock === currentSock) {
+                    sock = null;
+                }
+                statusConexao = "DESCONECTADO";
+                io.emit('status', { status: statusConexao });
+
+                if (reason === 405) {
+                    forceWaVersionRefresh = true;
+                    cachedWaVersion = null;
+                    cachedWaVersionAt = 0;
+                }
+
+                const shouldReconnect = reason !== DisconnectReason.loggedOut;
+                if (shouldReconnect) {
+                    reconnectAttempt += 1;
+                    const delayMs = calculateReconnectDelay(reconnectAttempt, reason);
+                    console.log(`🔄 [WhatsApp] Reconectando em ${Math.round(delayMs / 1000)}s (tentativa ${reconnectAttempt})...`);
+                    scheduleReconnect(delayMs);
+                } else {
+                    reconnectAttempt = 0;
+                    clearPostgresSession().finally(() => {
+                        if (fs.existsSync('auth_info_baileys')) fs.rmSync('auth_info_baileys', { recursive: true, force: true });
+                        scheduleReconnect(2000);
+                    });
+                }
+            }
+        });
+
+        currentSock.ev.on('contacts.upsert', async (contacts) => {
+            if (contacts?.length) {
+                console.log(`📇 [WhatsApp] ${contacts.length} contato(s) sincronizado(s).`);
+            }
+        });
+
+        currentSock.ev.on('contacts.update', async (contacts) => {
+            if (contacts?.length) {
+                console.log(`📇 [WhatsApp] ${contacts.length} contato(s) atualizado(s).`);
+            }
+        });
+
+        currentSock.ev.on('messages.upsert', async (m) => {
+            try {
+                const msg = m?.messages?.[0];
+                if (!msg || !msg.message || !msg.key?.remoteJid) return;
+                const rawJid = msg.key.remoteJid;
+
+                if (rawJid.includes('@lid')) {
+                    const altJid = msg.key.remoteJidAlt || msg.key.participantAlt;
+                    if (altJid && altJid.includes('@s.whatsapp.net')) {
+                        console.log(`🔗 [LID] ${rawJid} mapeado para ${altJid} automaticamente!`);
+                        await saveJidMapping(altJid, rawJid);
+                    }
+                }
 
         // Converte o JID pro mapeamento mais recente para unificar no DB
         const chatsRef = db ? db.get('chats').value() || {} : {};
@@ -1583,31 +1889,28 @@ async function connectToWhatsApp() {
         let imageUrl = undefined;
         let audioUrl = undefined;
 
-        if (msg.message.imageMessage) {
+        if (msg.message.imageMessage || msg.message.audioMessage) {
+            const isImg = !!msg.message.imageMessage;
             try {
-                const { downloadMediaMessage } = await import('@whiskeysockets/baileys');
-                const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), rekey: true });
-                const mediaDir = path.join(__dirname, 'public', 'media');
-                if (!fs.existsSync(mediaDir)) fs.mkdirSync(mediaDir, { recursive: true });
-                const fileName = `img-${msg.key.id}.jpg`;
-                fs.writeFileSync(path.join(mediaDir, fileName), buffer);
-                imageUrl = `/media/${fileName}`;
-                console.log(`📸 [WhatsApp] Imagem baixada com sucesso: ${imageUrl}`);
+                const { downloadMediaMessage } = await getBaileysModule();
+                const buffer = await downloadMediaMessage(
+                    msg,
+                    'buffer',
+                    {},
+                    { logger: pino({ level: 'silent' }), reuploadRequest: currentSock.updateMediaMessage }
+                );
+                const prefix = isImg ? 'img' : 'audio';
+                const ext = isImg ? 'jpg' : 'ogg';
+                const mediaUrl = persistMediaBuffer(buffer, `${prefix}-${sanitizeFileId(msg.key.id)}.${ext}`);
+                if (isImg) {
+                    imageUrl = mediaUrl;
+                    console.log(`📸 [WhatsApp] Imagem baixada com sucesso: ${imageUrl}`);
+                } else {
+                    audioUrl = mediaUrl;
+                    console.log(`🎵 [WhatsApp] Áudio baixado com sucesso: ${audioUrl}`);
+                }
             } catch (err) {
-                console.error('❌ Erro ao baixar imagem do WhatsApp:', err.message);
-            }
-        } else if (msg.message.audioMessage) {
-            try {
-                const { downloadMediaMessage } = await import('@whiskeysockets/baileys');
-                const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }), rekey: true });
-                const mediaDir = path.join(__dirname, 'public', 'media');
-                if (!fs.existsSync(mediaDir)) fs.mkdirSync(mediaDir, { recursive: true });
-                const fileName = `audio-${msg.key.id}.ogg`;
-                fs.writeFileSync(path.join(mediaDir, fileName), buffer);
-                audioUrl = `/media/${fileName}`;
-                console.log(`🎵 [WhatsApp] Áudio baixado com sucesso: ${audioUrl}`);
-            } catch (err) {
-                console.error('❌ Erro ao baixar áudio do WhatsApp:', err.message);
+                console.error(`❌ Erro ao baixar ${isImg ? 'imagem' : 'áudio'} do WhatsApp:`, err.message);
             }
         }
 
@@ -1660,7 +1963,7 @@ async function connectToWhatsApp() {
             const closedMsg = (btexts.store_closed || "Olá! Estamos fechados.").split('{nome}').join(pushName || '');
             const s = await sendHumanizedMessage(jid, { text: closedMsg });
             if (s) {
-                const rObj = { id: s.key.id, text: closedMsg, fromMe: true, time: getFormattedTime(), sender: sock.user.id, pushName: "Robô 🤖" };
+                const rObj = { id: s.key.id, text: closedMsg, fromMe: true, time: getFormattedTime(), sender: getBotSenderId(), pushName: "Robô 🤖" };
                 await saveMessage(jid, rObj, "Robo");
                 io.emit('new_msg', { jid, ...rObj });
             }
@@ -1694,7 +1997,7 @@ async function connectToWhatsApp() {
 
             const s = await sendHumanizedMessage(jid, { text: thanks });
             if (s) {
-                const rObj = { id: s.key.id, text: thanks, fromMe: true, time: getFormattedTime(), sender: sock.user.id, pushName: "Robô 🤖" };
+                const rObj = { id: s.key.id, text: thanks, fromMe: true, time: getFormattedTime(), sender: getBotSenderId(), pushName: "Robô 🤖" };
                 await saveMessage(jid, rObj, "Robo");
                 io.emit('new_msg', { jid, ...rObj });
             }
@@ -1715,7 +2018,7 @@ async function connectToWhatsApp() {
                 const richWelcome = `Olá ${pushName}! 👋\n\n🛍️ *PEDIDO RECEBIDO COM SUCESSO!*\n\nObrigado por escolher o *GuGA Bebidas*. Seu pedido *#${pId}* já caiu em nosso sistema e está na fila de preparo! 🚀\n\n💡 *O que acontece agora?*\nAssim que seu pedido for para a entrega, você será notificado aqui no Zap!\n\n👇 *Opções:* \n1️⃣ - Ver Status Atual 🛵\n2️⃣ - Falar com Atendente 👨‍💻`;
                 const s = await sendHumanizedMessage(jid, { text: richWelcome });
                 if (s) {
-                    const rObj = { id: s.key.id, text: richWelcome, fromMe: true, time: getFormattedTime(), sender: sock.user.id, pushName: "Robô 🤖" };
+                    const rObj = { id: s.key.id, text: richWelcome, fromMe: true, time: getFormattedTime(), sender: getBotSenderId(), pushName: "Robô 🤖" };
                     await saveMessage(jid, rObj, "Robo");
                     io.emit('new_msg', { jid, ...rObj });
                 }
@@ -1753,7 +2056,7 @@ async function connectToWhatsApp() {
 
                         const s = await sendHumanizedMessage(jid, { text: statusReply });
                         if (s) {
-                            const rObj = { id: s.key.id, text: statusReply, fromMe: true, time: getFormattedTime(), sender: sock.user.id, pushName: "Robô 🤖" };
+                            const rObj = { id: s.key.id, text: statusReply, fromMe: true, time: getFormattedTime(), sender: getBotSenderId(), pushName: "Robô 🤖" };
                             await saveMessage(jid, rObj, "Robo");
                             io.emit('new_msg', { jid, ...rObj });
                         }
@@ -1813,7 +2116,7 @@ async function connectToWhatsApp() {
             
             const s = await sendHumanizedMessage(jid, { text: reply });
             if (s) {
-                const rObj = { id: s.key.id, text: reply, fromMe: true, time: getFormattedTime(), sender: sock.user.id, pushName: "Robô 🤖" };
+                const rObj = { id: s.key.id, text: reply, fromMe: true, time: getFormattedTime(), sender: getBotSenderId(), pushName: "Robô 🤖" };
                 await saveMessage(jid, rObj, "Robo");
                 io.emit('new_msg', { jid, ...rObj });
             }
@@ -1991,18 +2294,49 @@ async function connectToWhatsApp() {
         if (reply) {
             const s = await sendHumanizedMessage(jid, { text: reply });
             if (s) {
-                const rObj = { id: s.key.id, text: reply, fromMe: true, time: getFormattedTime(), sender: sock.user.id, pushName: "Robô 🤖" };
+                const rObj = { id: s.key.id, text: reply, fromMe: true, time: getFormattedTime(), sender: getBotSenderId(), pushName: "Robô 🤖" };
                 await saveMessage(jid, rObj, "Robo");
                 io.emit('new_msg', { jid, ...rObj });
             }
         }
+            } catch (err) {
+                console.error('❌ [messages.upsert] Erro ao processar mensagem:', err);
+            }
+        });
+    } catch (err) {
+        console.error('❌ [WhatsApp] Falha ao iniciar conexão:', err.message);
+        reconnectAttempt += 1;
+        const delayMs = calculateReconnectDelay(reconnectAttempt);
+        console.log(`🔄 [WhatsApp] Tentando novamente em ${Math.round(delayMs / 1000)}s (tentativa ${reconnectAttempt})...`);
+        scheduleReconnect(delayMs);
+    } finally {
+        isConnectingWhatsApp = false;
+    }
+}
+
+process.on('unhandledRejection', (reason) => {
+    console.error('❌ [UnhandledRejection]:', reason);
+});
+
+if (require.main === module) {
+    initDB().then(async () => {
+        await mergeDuplicateChats();
+        server.listen(port, () => connectToWhatsApp());
+        setInterval(checkInactivity, 60000); // Checa inatividade a cada 1 minuto
+        setInterval(cleanupOldChats, 3600000); // Limpa chats antigos a cada 1 hora
+        cleanupOldChats(); // Limpeza inicial ao ligar o robô
+    }).catch((err) => {
+        console.error('❌ [Startup] Erro fatal ao inicializar DB:', err);
+        process.exit(1);
     });
 }
 
-initDB().then(async () => {
-    await mergeDuplicateChats();
-    server.listen(port, () => connectToWhatsApp());
-    setInterval(checkInactivity, 60000); // Checa inatividade a cada 1 minuto
-    setInterval(cleanupOldChats, 3600000); // Limpa chats antigos a cada 1 hora
-    cleanupOldChats(); // Limpeza inicial ao ligar o robô
-});
+module.exports = {
+    resolveWhatsAppVersion,
+    calculateReconnectDelay,
+    persistMediaBuffer,
+    persistBase64Image,
+    pruneMapEntries,
+    cleanupOldMediaFiles,
+    runInBatches
+};
