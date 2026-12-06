@@ -221,9 +221,9 @@
 
 <div id="qr-overlay" style="display: flex;">
     <h2 id="status-text">Iniciando...</h2>
-    <p id="qr-hint-text" style="color: #54656f; font-size: 14px; margin-top: 8px; max-width: 340px; text-align: center;"></p>
+    <p id="qr-hint-text" style="color: #54656f; font-size: 14px; margin-top: 8px; max-width: 360px; text-align: center;"></p>
     <img id="qr-img" src="" alt="QR Code" style="width: 250px; margin: 20px; display: none; border-radius: 8px; border: 1px solid #e1e9eb;">
-    <button id="btn-request-qr" onclick="solicitarNovoQr(true)" style="display: none; margin-top: 8px; padding: 12px 22px; background: #00a884; color: white; border: none; border-radius: 8px; font-weight: bold; font-size: 14px; cursor: pointer;">🔄 Gerar Novo QR Code</button>
+    <button id="btn-request-qr" onclick="solicitarNovoQr(true)" style="display: none; margin-top: 8px; padding: 10px 18px; background: #00a884; color: white; border: none; border-radius: 8px; font-weight: bold; font-size: 13px; cursor: pointer;">🔄 Atualizar QR</button>
 </div>
 <div id="sidebar">
     <div id="sidebar-header" style="display: flex; justify-content: space-between; align-items: center; padding: 10px 15px;">
@@ -374,19 +374,26 @@
     let tabAtiva = false; // Controla se a aba do Zap está visível no Admin
     let lastRenderedDateLabel = null; // Rastreia o rótulo da última data renderizada no chat atual
     let lastBotStatus = 'INICIANDO';
-    let lastQrPaused = false;
     let hasActiveQr = false;
+    let qrBtnResetTimer = null;
 
     function solicitarNovoQr(force = true) {
         const btn = document.getElementById('btn-request-qr');
         const hint = document.getElementById('qr-hint-text');
         if (btn) {
             btn.disabled = true;
-            btn.innerText = '⏳ Gerando novo QR Code...';
+            btn.innerText = '⏳ Gerando QR...';
         }
         if (hint) {
             hint.innerText = 'Solicitando novo QR Code ao WhatsApp, aguarde alguns segundos...';
         }
+        if (qrBtnResetTimer) clearTimeout(qrBtnResetTimer);
+        qrBtnResetTimer = setTimeout(() => {
+            if (btn) {
+                btn.disabled = false;
+                btn.innerText = '🔄 Atualizar QR';
+            }
+        }, 8000);
         socket.emit('request_qr', { force: !!force });
     }
 
@@ -402,7 +409,7 @@
                 console.log("Aba Zap ativa:", tabAtiva);
                 
                 if (tabAtiva && changed) {
-                    if (lastBotStatus !== 'CONECTADO' && (lastQrPaused || !hasActiveQr)) {
+                    if (lastBotStatus !== 'CONECTADO' && !hasActiveQr) {
                         socket.emit('request_qr', { force: false });
                     }
                     if (currentJid && chatData[currentJid]) {
@@ -425,7 +432,6 @@
     socket.on('status', (data) => {
         const status = data?.status || 'DESCONECTADO';
         lastBotStatus = status;
-        lastQrPaused = !!(data && data.qrPaused);
 
         const statusText = document.getElementById('status-text');
         const hint = document.getElementById('qr-hint-text');
@@ -434,7 +440,7 @@
         const overlay = document.getElementById('qr-overlay');
 
         if (statusText) {
-            statusText.innerText = lastQrPaused ? 'AGUARDANDO QR (PAUSADO)' : status;
+            statusText.innerText = status;
         }
         if (overlay) {
             overlay.style.display = (status === 'CONECTADO') ? 'none' : 'flex';
@@ -449,15 +455,18 @@
         if (btn) {
             btn.style.display = (status === 'CONECTADO') ? 'none' : 'inline-block';
             btn.disabled = false;
-            btn.innerText = '🔄 Gerar Novo QR Code';
+            btn.innerText = '🔄 Atualizar QR';
+            if (qrBtnResetTimer) {
+                clearTimeout(qrBtnResetTimer);
+                qrBtnResetTimer = null;
+            }
         }
         if (hint) {
-            if (lastQrPaused) {
-                hint.innerText = 'O QR Code expirou sem leitura. Clique abaixo para gerar um novo QR e escanear no WhatsApp.';
-            } else if (status === 'AGUARDANDO QR') {
+            if (status === 'AGUARDANDO QR') {
                 hint.innerText = 'Abra o WhatsApp no celular → Dispositivos conectados → Conectar dispositivo.';
             } else if (status !== 'CONECTADO') {
-                hint.innerText = 'Conexão desconectada. Clique abaixo para gerar um novo QR ou aguarde a reconexão automática.';
+                const detail = data?.lastConnectError || (data?.lastDisconnectCode ? `código ${data.lastDisconnectCode}` : '');
+                hint.innerText = 'Gerando QR Code automaticamente, aguarde alguns segundos...' + (detail ? ` (${detail})` : '');
             } else {
                 hint.innerText = '';
             }
@@ -484,7 +493,11 @@
         if (btn) {
             btn.style.display = 'inline-block';
             btn.disabled = false;
-            btn.innerText = '🔄 Gerar Novo QR Code';
+            btn.innerText = '🔄 Atualizar QR';
+            if (qrBtnResetTimer) {
+                clearTimeout(qrBtnResetTimer);
+                qrBtnResetTimer = null;
+            }
         }
     });
     socket.on('history', (history) => { 

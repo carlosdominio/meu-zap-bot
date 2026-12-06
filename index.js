@@ -89,7 +89,10 @@ async function usePostgresAuthState() {
     const readData = async (id, throwOnDbError = false) => {
         let res;
         try {
-            res = await pgPool.query('SELECT value FROM zap_session WHERE id = $1', [id]);
+            res = await Promise.race([
+                pgPool.query('SELECT value FROM zap_session WHERE id = $1', [id]),
+                new Promise((_, reject) => setTimeout(() => reject(new Error(`Timeout ao ler ${id} no PostgreSQL`)), 6000))
+            ]);
         } catch (err) {
             if (throwOnDbError) throw err;
             console.error(`❌ [PostgreSQL] Erro ao consultar ${id}:`, err.message);
@@ -297,8 +300,7 @@ app.get('/qr', (req, res) => {
         return res.send('<html><body style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;font-family:sans-serif;background:#e5ddd5;"> <div style="background:white;padding:40px;border-radius:20px;box-shadow:0 4px 15px rgba(0,0,0,0.1);text-align:center;"> <h1 style="color:#075e54;">✅ Bot Conectado!</h1> <p style="color:#555;">O robô já está operando normalmente.</p> </div> </body></html>');
     }
 
-    // Se estiver pausado por inatividade de QR ou sem tentativa ativa, dispara novo QR imediatamente
-    if (forceNew || waitingUserQrTrigger || (!lastQr && !isConnectingWhatsApp && !reconnectTimer)) {
+    if (forceNew || (!lastQr && !isConnectingWhatsApp && !reconnectTimer)) {
         requestWhatsAppQrOrReconnect('http_qr', forceNew);
     }
 
@@ -323,7 +325,8 @@ app.get('/qr', (req, res) => {
             </html>
         `);
     } else {
-        res.send(`<html><body style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;font-family:sans-serif;background:#e5ddd5;"> <div style="background:white;padding:40px;border-radius:20px;box-shadow:0 4px 15px rgba(0,0,0,0.1);text-align:center;"> <h2 style="color:#075e54;">⏳ Gerando QR Code...</h2> <p style="color:#666;">Aguarde alguns segundos e a página irá carregar o código.</p> <a href="${refreshHref}" style="display:inline-block;margin-top:14px;padding:10px 18px;background:#00a884;color:white;text-decoration:none;border-radius:8px;font-weight:bold;">🔄 Tentar Agora</a> </div> <script>setTimeout(() => { location.href = '/qr?${tokenParam}'; }, 3000);</script> </body></html>`);
+        const diagInfo = lastConnectError || (lastDisconnectCode ? `Código ${lastDisconnectCode}` : '');
+        res.send(`<html><body style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;font-family:sans-serif;background:#e5ddd5;"> <div style="background:white;padding:40px;border-radius:20px;box-shadow:0 4px 15px rgba(0,0,0,0.1);text-align:center;"> <h2 style="color:#075e54;">⏳ Gerando QR Code automaticamente...</h2> <p style="color:#666;">Aguarde alguns segundos que o QR aparecerá nesta tela.</p> ${diagInfo ? `<p style="color:#b45309;font-size:12px;">Status interno: ${diagInfo}</p>` : ''} <a href="${refreshHref}" style="display:inline-block;margin-top:14px;padding:10px 18px;background:#00a884;color:white;text-decoration:none;border-radius:8px;font-weight:bold;">🔄 Forçar Novo QR</a> </div> <script>setTimeout(() => { location.href = '/qr?${tokenParam}'; }, 3000);</script> </body></html>`);
     }
 });
 
@@ -753,7 +756,15 @@ app.use('/api/', (req, res, next) => {
 
 app.use(express.static('public'));
 app.get('/health', (req, res) => res.send('OK'));
-app.get('/status', (req, res) => res.json({ status: statusConexao, qrPaused: waitingUserQrTrigger }));
+app.get('/status', (req, res) => res.json({
+    status: statusConexao,
+    isConnecting: isConnectingWhatsApp,
+    connectStep,
+    hasPairedCreds: activePairHasCreds,
+    lastDisconnectCode,
+    lastConnectError,
+    reconnectAttempt
+}));
 
 // ROTA PARA NOTIFICAÇÕES DE STATUS DE DELIVERY
 app.post('/api/notify-delivery', async (req, res) => {
@@ -1482,7 +1493,13 @@ io.use((socket, next) => {
 });
 
 io.on('connection', (socket) => {
-    socket.emit('status', { status: statusConexao, qrPaused: waitingUserQrTrigger });
+    socket.emit('status', {
+        status: statusConexao,
+        isConnecting: isConnectingWhatsApp,
+        connectStep,
+        lastDisconnectCode,
+        lastConnectError
+    });
     if (lastQr && statusConexao === 'AGUARDANDO QR') socket.emit('qr', lastQr);
     socket.on('request_qr', (data) => {
         requestWhatsAppQrOrReconnect('painel_socket', !!(data && data.force));
@@ -1769,7 +1786,7 @@ io.on('connection', (socket) => {
 const WA_VERSION_CACHE_TTL_MS = 60 * 60 * 1000;
 const RECONNECT_MIN_DELAY_MS = 3000;
 const RECONNECT_MAX_DELAY_MS = 60000;
-const MAX_QR_TIMEOUT_CYCLES = 2;
+const QR_RETRY_DELAY_MS = 4000;
 let cachedWaVersion = null;
 let cachedWaVersionAt = 0;
 let forceWaVersionRefresh = false;
@@ -1777,12 +1794,14 @@ let isConnectingWhatsApp = false;
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 let qrTimeoutCycles = 0;
-let waitingUserQrTrigger = false;
 let activePairHasCreds = false;
 let pendingManualQrRequest = false;
+let connectStep = 'idle';
+let lastDisconnectCode = null;
+let lastConnectError = null;
 let activeSocketToken = 0;
 
-/** Resolves the live WhatsApp Web client version with Baileys/built-in fallbacks. */
+/** Resolves the live WhatsApp Web client version with short timeouts so QR generation never stalls. */
 async function resolveWhatsAppVersion(baileysMod, forceRefresh = false) {
     const now = Date.now();
     if (!forceRefresh && cachedWaVersion && (now - cachedWaVersionAt) < WA_VERSION_CACHE_TTL_MS) {
@@ -1793,7 +1812,10 @@ async function resolveWhatsAppVersion(baileysMod, forceRefresh = false) {
 
     if (typeof baileysMod.fetchLatestWaWebVersion === 'function') {
         try {
-            const res = await baileysMod.fetchLatestWaWebVersion({ signal: AbortSignal.timeout(8000) });
+            const res = await Promise.race([
+                baileysMod.fetchLatestWaWebVersion({ signal: AbortSignal.timeout(2500) }),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout WA Web version (2.5s)')), 2600))
+            ]);
             if (res?.isLatest && Array.isArray(res.version)) {
                 cachedWaVersion = res.version;
                 cachedWaVersionAt = Date.now();
@@ -1810,7 +1832,10 @@ async function resolveWhatsAppVersion(baileysMod, forceRefresh = false) {
 
     if (typeof baileysMod.fetchLatestBaileysVersion === 'function') {
         try {
-            const res = await baileysMod.fetchLatestBaileysVersion({ signal: AbortSignal.timeout(8000) });
+            const res = await Promise.race([
+                baileysMod.fetchLatestBaileysVersion({ signal: AbortSignal.timeout(2500) }),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout Baileys version (2.5s)')), 2600))
+            ]);
             if (Array.isArray(res?.version)) {
                 cachedWaVersion = res.version;
                 cachedWaVersionAt = Date.now();
@@ -1835,8 +1860,8 @@ function calculateReconnectDelay(attempt, reason) {
     return Math.min(RECONNECT_MAX_DELAY_MS, baseDelay * Math.pow(2, Math.min(step, 5)));
 }
 
-/** Classifies a socket close event to avoid 24/7 QR loops while keeping paired reconnects resilient. */
-function decideReconnectAction({ reason, message = '', hasPairedCreds = false, currentQrCycles = 0, currentReconnectAttempt = 0, maxQrCycles = MAX_QR_TIMEOUT_CYCLES, loggedOutCode = 401, restartRequiredCode = 515 }) {
+/** Classifies a disconnect reason: expired QRs regenerate automatically in 4s without 48s escalation. */
+function decideReconnectAction({ reason, message = '', hasPairedCreds = false, currentQrCycles = 0, currentReconnectAttempt = 0, loggedOutCode = 401, restartRequiredCode = 515 }) {
     const errMsg = String(message || '');
     if (reason === loggedOutCode) {
         return { action: 'clear_and_restart', delayMs: 2000, nextQrCycles: 0, nextAttempt: 0, refreshWaVersion: false };
@@ -1847,11 +1872,7 @@ function decideReconnectAction({ reason, message = '', hasPairedCreds = false, c
 
     const isQrTimeout = (reason === 408 && /QR refs attempts ended/i.test(errMsg)) || (!hasPairedCreds && reason === 408);
     if (isQrTimeout) {
-        const nextQrCycles = currentQrCycles + 1;
-        if (nextQrCycles >= maxQrCycles) {
-            return { action: 'pause_qr', delayMs: 0, nextQrCycles, nextAttempt: 0, refreshWaVersion: false };
-        }
-        return { action: 'reconnect', delayMs: RECONNECT_MIN_DELAY_MS, nextQrCycles, nextAttempt: 0, refreshWaVersion: false };
+        return { action: 'reconnect', delayMs: QR_RETRY_DELAY_MS, nextQrCycles: currentQrCycles + 1, nextAttempt: 0, refreshWaVersion: false };
     }
 
     const nextAttempt = currentReconnectAttempt + 1;
@@ -1865,6 +1886,7 @@ function decideReconnectAction({ reason, message = '', hasPairedCreds = false, c
     };
 }
 
+/** Destroys previous Baileys socket with a strict 1s timeout so ws.close() can never deadlock reconnects. */
 async function destroyCurrentSocket() {
     const oldSock = sock;
     sock = null;
@@ -1873,11 +1895,17 @@ async function destroyCurrentSocket() {
         try { oldSock.ev?.removeAllListeners?.(evName); } catch (_) {}
     }
     try {
-        if (typeof oldSock.destroy === 'function') {
-            await oldSock.destroy();
-        } else if (typeof oldSock.end === 'function') {
-            await oldSock.end();
-        }
+        // Força fechamento imediato do WebSocket subjacente antes de aguardar destroy()
+        oldSock.ws?.socket?.terminate?.();
+    } catch (_) {}
+    try {
+        const closeOp = typeof oldSock.destroy === 'function'
+            ? oldSock.destroy()
+            : (typeof oldSock.end === 'function' ? oldSock.end() : Promise.resolve());
+        await Promise.race([
+            Promise.resolve(closeOp).catch(() => {}),
+            new Promise((resolve) => setTimeout(resolve, 1000))
+        ]);
     } catch (_) {}
 }
 
@@ -1894,21 +1922,20 @@ function scheduleReconnect(delayMs) {
     }, delayMs);
 }
 
-/** Resumes QR/socket connection when requested by an operator viewing /qr or the Zap panel. */
+/** Immediately triggers a fresh QR generation or reconnect without deadlocking on busy sockets. */
 function requestWhatsAppQrOrReconnect(source = 'manual', forceRestart = false) {
     if (statusConexao === 'CONECTADO' && sock) return false;
-    if (isConnectingWhatsApp) {
-        if (forceRestart) pendingManualQrRequest = true;
-        return true;
-    }
     if (!forceRestart && statusConexao === 'AGUARDANDO QR' && lastQr && sock) {
         return false;
+    }
+    if (isConnectingWhatsApp) {
+        pendingManualQrRequest = true;
+        return true;
     }
     if (reconnectTimer) {
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
     }
-    waitingUserQrTrigger = false;
     qrTimeoutCycles = 0;
     reconnectAttempt = 0;
     lastQr = null;
@@ -1924,15 +1951,29 @@ async function connectToWhatsApp() {
     }
     isConnectingWhatsApp = true;
     const socketToken = ++activeSocketToken;
+    connectStep = 'destroying_old_socket';
+    lastConnectError = null;
 
     try {
         await destroyCurrentSocket();
+        connectStep = 'loading_baileys';
         const baileysMod = await getBaileysModule();
         const { default: makeWASocket, DisconnectReason, Browsers } = baileysMod;
+        connectStep = 'resolving_wa_version';
         const version = await resolveWhatsAppVersion(baileysMod, forceWaVersionRefresh);
         forceWaVersionRefresh = false;
-        const { state, saveCreds } = await usePostgresAuthState();
+
+        connectStep = 'loading_postgres_auth';
+        let authResult;
+        try {
+            authResult = await usePostgresAuthState();
+        } catch (pgErr) {
+            console.error('❌ [PostgreSQL] Falha ao carregar sessão zap_session:', pgErr.message);
+            throw pgErr;
+        }
+        const { state, saveCreds } = authResult;
         activePairHasCreds = !!(state?.creds?.me?.id);
+        connectStep = activePairHasCreds ? 'opening_paired_socket' : 'opening_qr_socket';
 
         const currentSock = makeWASocket({
             version,
@@ -1951,7 +1992,8 @@ async function connectToWhatsApp() {
             if (qr) {
                 console.log('📸 [WhatsApp] Novo QR Code gerado!');
                 qrcodeTerminal.generate(qr, { small: true });
-                waitingUserQrTrigger = false;
+                connectStep = 'qr_ready';
+                lastConnectError = null;
                 statusConexao = "AGUARDANDO QR";
                 QRCode.toDataURL(qr).then(url => {
                     if (socketToken === activeSocketToken && statusConexao === "AGUARDANDO QR") {
@@ -1959,18 +2001,20 @@ async function connectToWhatsApp() {
                         io.emit('qr', url);
                     }
                 }).catch(() => {});
-                io.emit('status', { status: statusConexao, qrPaused: false });
+                io.emit('status', { status: statusConexao, connectStep });
             }
             if (connection === 'open') {
                 reconnectAttempt = 0;
                 qrTimeoutCycles = 0;
-                waitingUserQrTrigger = false;
                 activePairHasCreds = true;
                 forceWaVersionRefresh = false;
+                connectStep = 'open';
+                lastDisconnectCode = null;
+                lastConnectError = null;
                 statusConexao = "CONECTADO";
                 lastQr = null;
                 io.emit('qr', null);
-                io.emit('status', { status: statusConexao, qrPaused: false });
+                io.emit('status', { status: statusConexao, connectStep });
                 console.log('✅ Bot CONECTADO e Pronto!');
             }
             if (connection === 'close') {
@@ -1981,6 +2025,9 @@ async function connectToWhatsApp() {
                     sock = null;
                 }
                 const currentlyPaired = activePairHasCreds || !!(currentSock?.authState?.creds?.me?.id);
+                lastDisconnectCode = reason || null;
+                lastConnectError = message || (reason ? `Conexão encerrada (${reason})` : null);
+                connectStep = `closed_${reason || 'unknown'}`;
                 lastQr = null;
                 statusConexao = "DESCONECTADO";
                 io.emit('qr', null);
@@ -2002,22 +2049,21 @@ async function connectToWhatsApp() {
                     cachedWaVersionAt = 0;
                 }
 
-                if (decision.action === 'pause_qr') {
-                    waitingUserQrTrigger = true;
-                    io.emit('status', { status: statusConexao, qrPaused: true });
-                    console.log(`⏸️ [WhatsApp] QR Code expirou após ${qrTimeoutCycles} ciclo(s) sem leitura. Reconexão pausada até abertura do painel (/qr) ou clique em "Gerar Novo QR".`);
-                } else if (decision.action === 'clear_and_restart') {
-                    waitingUserQrTrigger = false;
+                io.emit('status', {
+                    status: statusConexao,
+                    connectStep,
+                    lastDisconnectCode,
+                    lastConnectError
+                });
+
+                if (decision.action === 'clear_and_restart') {
                     activePairHasCreds = false;
-                    io.emit('status', { status: statusConexao, qrPaused: false });
                     clearPostgresSession().finally(() => {
                         if (fs.existsSync('auth_info_baileys')) fs.rmSync('auth_info_baileys', { recursive: true, force: true });
                         scheduleReconnect(decision.delayMs);
                     });
                 } else {
-                    waitingUserQrTrigger = false;
-                    io.emit('status', { status: statusConexao, qrPaused: false });
-                    console.log(`🔄 [WhatsApp] Reconectando em ${Math.round(decision.delayMs / 1000)}s (tentativa ${reconnectAttempt || 1})...`);
+                    console.log(`🔄 [WhatsApp] Reconectando automaticamente em ${Math.round(decision.delayMs / 1000)}s (tentativa ${reconnectAttempt || qrTimeoutCycles || 1})...`);
                     scheduleReconnect(decision.delayMs);
                 }
             }
@@ -2494,6 +2540,14 @@ async function connectToWhatsApp() {
         });
     } catch (err) {
         console.error('❌ [WhatsApp] Falha ao iniciar conexão:', err.message);
+        lastConnectError = err.message;
+        connectStep = 'connect_error';
+        io.emit('status', {
+            status: statusConexao,
+            connectStep,
+            lastDisconnectCode,
+            lastConnectError
+        });
         reconnectAttempt += 1;
         const delayMs = calculateReconnectDelay(reconnectAttempt);
         console.log(`🔄 [WhatsApp] Tentando novamente em ${Math.round(delayMs / 1000)}s (tentativa ${reconnectAttempt})...`);
@@ -2548,7 +2602,9 @@ module.exports = {
     _getTestState: () => ({
         statusConexao,
         lastQr,
-        waitingUserQrTrigger,
+        connectStep,
+        lastDisconnectCode,
+        lastConnectError,
         qrTimeoutCycles,
         reconnectAttempt
     }),
@@ -2559,7 +2615,9 @@ module.exports = {
         }
         statusConexao = 'DESCONECTADO';
         lastQr = null;
-        waitingUserQrTrigger = false;
+        connectStep = 'idle';
+        lastDisconnectCode = null;
+        lastConnectError = null;
         qrTimeoutCycles = 0;
         reconnectAttempt = 0;
         activePairHasCreds = false;
