@@ -45,10 +45,26 @@ async function runInBatches(taskFactories, batchSize = 10) {
 
 let zapSessionSchemaReady = false;
 let zapDbSchemaReady = false;
+let pgAuthDisabledReason = null;
+
+function getLocalAuthDir() {
+    return process.env.LOCAL_AUTH_DIR || 'auth_info_baileys';
+}
+
+/** Identifies fatal PostgreSQL auth/config errors that cannot recover via retries. */
+function isFatalPostgresConfigError(err) {
+    if (!err) return false;
+    const code = String(err.code || '').toUpperCase();
+    const msg = String(err.message || '');
+    if (['28P01', '28000', '3D000', '3F000', 'ENOTFOUND', 'EAI_AGAIN'].includes(code)) {
+        return true;
+    }
+    return /password authentication failed|role .* does not exist|database .* does not exist|no pg_hba\.conf entry/i.test(msg);
+}
 
 /** Ensures the zap_session table exists once per process before querying auth keys. */
 async function ensureZapSessionTable() {
-    if (!pgPool || zapSessionSchemaReady) return;
+    if (!pgPool || pgAuthDisabledReason || zapSessionSchemaReady) return;
     await pgPool.query(`
         CREATE TABLE IF NOT EXISTS zap_session (
             id TEXT PRIMARY KEY,
@@ -61,7 +77,7 @@ async function ensureZapSessionTable() {
 
 /** Ensures the zap_db table exists once per process before reading/writing bot state. */
 async function ensureZapDbTable() {
-    if (!pgPool || zapDbSchemaReady) return;
+    if (!pgPool || pgAuthDisabledReason || zapDbSchemaReady) return;
     await pgPool.query(`
         CREATE TABLE IF NOT EXISTS zap_db (
             id TEXT PRIMARY KEY,
@@ -72,19 +88,30 @@ async function ensureZapDbTable() {
     zapDbSchemaReady = true;
 }
 
-/** Loads and persists Baileys auth state in PostgreSQL without masking transient DB errors as fresh pairing. */
+/** Loads Baileys auth state in PostgreSQL, falling back locally only on fatal Postgres config errors. */
 async function usePostgresAuthState() {
     const baileys = await getBaileysModule();
-    const { initAuthCreds, BufferJSON, proto } = baileys;
+    const { initAuthCreds, BufferJSON, proto, useMultiFileAuthState } = baileys;
+    const localAuthDir = getLocalAuthDir();
 
-    // Fallback para arquivo local se DATABASE_URL não estiver configurada
-    if (!pgPool) {
-        const { useMultiFileAuthState } = baileys;
-        console.log('⚠️ [Auth] DATABASE_URL não configurada. Usando auth_info_baileys local.');
-        return useMultiFileAuthState('auth_info_baileys');
+    if (!pgPool || pgAuthDisabledReason) {
+        console.log(pgAuthDisabledReason
+            ? `⚠️ [Auth] PostgreSQL desabilitado (${pgAuthDisabledReason}). Usando ${localAuthDir} local.`
+            : `⚠️ [Auth] DATABASE_URL não configurada. Usando ${localAuthDir} local.`
+        );
+        return useMultiFileAuthState(localAuthDir);
     }
 
-    await ensureZapSessionTable();
+    try {
+        await ensureZapSessionTable();
+    } catch (err) {
+        if (isFatalPostgresConfigError(err)) {
+            pgAuthDisabledReason = err.message;
+            console.warn(`⚠️ [Auth] Falha fatal de configuração no PostgreSQL (${err.message}). Alternando para ${localAuthDir} local para liberar o QR Code.`);
+            return useMultiFileAuthState(localAuthDir);
+        }
+        throw err;
+    }
 
     const readData = async (id, throwOnDbError = false) => {
         let res;
@@ -117,8 +144,18 @@ async function usePostgresAuthState() {
         } catch (e) { console.error(`❌ [PostgreSQL] Erro ao salvar ${id}:`, e.message); }
     };
 
-    // Erros de conexão/timeout na leitura de creds propagam para o loop de retry sem sobrescrever sessão pareada
-    const existingCreds = await readData('creds', true);
+    let existingCreds;
+    try {
+        // Erros transitórios de banco propagam para retry; erros fatais de senha/host liberam fallback local
+        existingCreds = await readData('creds', true);
+    } catch (err) {
+        if (isFatalPostgresConfigError(err)) {
+            pgAuthDisabledReason = err.message;
+            console.warn(`⚠️ [Auth] Falha fatal ao ler creds no PostgreSQL (${err.message}). Alternando para ${localAuthDir} local para liberar o QR Code.`);
+            return useMultiFileAuthState(localAuthDir);
+        }
+        throw err;
+    }
     const credsData = existingCreds || initAuthCreds();
 
     const state = {
@@ -209,7 +246,7 @@ async function usePostgresAuthState() {
 }
 
 async function clearPostgresSession() {
-    if (!pgPool) return;
+    if (!pgPool || pgAuthDisabledReason) return;
     try {
         await pgPool.query('DELETE FROM zap_session');
         console.log('🗑️ [PostgreSQL] Sessão apagada do banco.');
@@ -219,19 +256,23 @@ async function clearPostgresSession() {
 // Banco de dados local
 const low = require('lowdb');
 
+function readLocalDbJson() {
+    try {
+        if (fs.existsSync('db.json')) {
+            return JSON.parse(fs.readFileSync('db.json', 'utf8'));
+        }
+    } catch (_) {}
+    return {};
+}
+
 class PostgresAdapter {
     constructor(key) {
         this.key = key;
     }
     
     async read() {
-        if (!pgPool) {
-            try {
-                if (fs.existsSync('db.json')) {
-                    return JSON.parse(fs.readFileSync('db.json', 'utf8'));
-                }
-            } catch (e) {}
-            return {};
+        if (!pgPool || pgAuthDisabledReason) {
+            return readLocalDbJson();
         }
         
         try {
@@ -242,12 +283,16 @@ class PostgresAdapter {
             }
         } catch (e) {
             console.error("❌ [PostgreSQL DB] Erro ao ler banco de dados:", e.message);
+            if (isFatalPostgresConfigError(e)) {
+                pgAuthDisabledReason = e.message;
+                return readLocalDbJson();
+            }
         }
         return {};
     }
     
     async write(data) {
-        if (!pgPool) {
+        if (!pgPool || pgAuthDisabledReason) {
             fs.writeFileSync('db.json', JSON.stringify(data, null, 2), 'utf8');
             return;
         }
@@ -260,6 +305,10 @@ class PostgresAdapter {
             );
         } catch (e) {
             console.error("❌ [PostgreSQL DB] Erro ao gravar banco de dados:", e.message);
+            if (isFatalPostgresConfigError(e)) {
+                pgAuthDisabledReason = e.message;
+                try { fs.writeFileSync('db.json', JSON.stringify(data, null, 2), 'utf8'); } catch (_) {}
+            }
         }
     }
 }
@@ -756,15 +805,21 @@ app.use('/api/', (req, res, next) => {
 
 app.use(express.static('public'));
 app.get('/health', (req, res) => res.send('OK'));
-app.get('/status', (req, res) => res.json({
-    status: statusConexao,
-    isConnecting: isConnectingWhatsApp,
-    connectStep,
-    hasPairedCreds: activePairHasCreds,
-    lastDisconnectCode,
-    lastConnectError,
-    reconnectAttempt
-}));
+function buildStatusPayload() {
+    return {
+        status: statusConexao,
+        isConnecting: isConnectingWhatsApp,
+        connectStep,
+        hasPairedCreds: activePairHasCreds,
+        authMode: (pgPool && !pgAuthDisabledReason) ? 'postgres' : 'local_fallback',
+        postgresWarning: pgAuthDisabledReason,
+        lastDisconnectCode,
+        lastConnectError,
+        reconnectAttempt
+    };
+}
+
+app.get('/status', (req, res) => res.json(buildStatusPayload()));
 
 // ROTA PARA NOTIFICAÇÕES DE STATUS DE DELIVERY
 app.post('/api/notify-delivery', async (req, res) => {
@@ -1493,13 +1548,7 @@ io.use((socket, next) => {
 });
 
 io.on('connection', (socket) => {
-    socket.emit('status', {
-        status: statusConexao,
-        isConnecting: isConnectingWhatsApp,
-        connectStep,
-        lastDisconnectCode,
-        lastConnectError
-    });
+    socket.emit('status', buildStatusPayload());
     if (lastQr && statusConexao === 'AGUARDANDO QR') socket.emit('qr', lastQr);
     socket.on('request_qr', (data) => {
         requestWhatsAppQrOrReconnect('painel_socket', !!(data && data.force));
@@ -2001,7 +2050,7 @@ async function connectToWhatsApp() {
                         io.emit('qr', url);
                     }
                 }).catch(() => {});
-                io.emit('status', { status: statusConexao, connectStep });
+                io.emit('status', buildStatusPayload());
             }
             if (connection === 'open') {
                 reconnectAttempt = 0;
@@ -2014,7 +2063,7 @@ async function connectToWhatsApp() {
                 statusConexao = "CONECTADO";
                 lastQr = null;
                 io.emit('qr', null);
-                io.emit('status', { status: statusConexao, connectStep });
+                io.emit('status', buildStatusPayload());
                 console.log('✅ Bot CONECTADO e Pronto!');
             }
             if (connection === 'close') {
@@ -2049,17 +2098,13 @@ async function connectToWhatsApp() {
                     cachedWaVersionAt = 0;
                 }
 
-                io.emit('status', {
-                    status: statusConexao,
-                    connectStep,
-                    lastDisconnectCode,
-                    lastConnectError
-                });
+                io.emit('status', buildStatusPayload());
 
                 if (decision.action === 'clear_and_restart') {
                     activePairHasCreds = false;
                     clearPostgresSession().finally(() => {
-                        if (fs.existsSync('auth_info_baileys')) fs.rmSync('auth_info_baileys', { recursive: true, force: true });
+                        const localDir = getLocalAuthDir();
+                        if (fs.existsSync(localDir)) fs.rmSync(localDir, { recursive: true, force: true });
                         scheduleReconnect(decision.delayMs);
                     });
                 } else {
@@ -2542,12 +2587,7 @@ async function connectToWhatsApp() {
         console.error('❌ [WhatsApp] Falha ao iniciar conexão:', err.message);
         lastConnectError = err.message;
         connectStep = 'connect_error';
-        io.emit('status', {
-            status: statusConexao,
-            connectStep,
-            lastDisconnectCode,
-            lastConnectError
-        });
+        io.emit('status', buildStatusPayload());
         reconnectAttempt += 1;
         const delayMs = calculateReconnectDelay(reconnectAttempt);
         console.log(`🔄 [WhatsApp] Tentando novamente em ${Math.round(delayMs / 1000)}s (tentativa ${reconnectAttempt})...`);
@@ -2584,6 +2624,7 @@ module.exports = {
     io,
     initDB,
     usePostgresAuthState,
+    isFatalPostgresConfigError,
     connectToWhatsApp,
     requestWhatsAppQrOrReconnect,
     decideReconnectAction,
@@ -2605,6 +2646,7 @@ module.exports = {
         connectStep,
         lastDisconnectCode,
         lastConnectError,
+        pgAuthDisabledReason,
         qrTimeoutCycles,
         reconnectAttempt
     }),
@@ -2618,6 +2660,7 @@ module.exports = {
         connectStep = 'idle';
         lastDisconnectCode = null;
         lastConnectError = null;
+        pgAuthDisabledReason = null;
         qrTimeoutCycles = 0;
         reconnectAttempt = 0;
         activePairHasCreds = false;

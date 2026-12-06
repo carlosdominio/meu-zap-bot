@@ -224,6 +224,7 @@
     <p id="qr-hint-text" style="color: #54656f; font-size: 14px; margin-top: 8px; max-width: 360px; text-align: center;"></p>
     <img id="qr-img" src="" alt="QR Code" style="width: 250px; margin: 20px; display: none; border-radius: 8px; border: 1px solid #e1e9eb;">
     <button id="btn-request-qr" onclick="solicitarNovoQr(true)" style="display: none; margin-top: 8px; padding: 10px 18px; background: #00a884; color: white; border: none; border-radius: 8px; font-weight: bold; font-size: 13px; cursor: pointer;">🔄 Atualizar QR</button>
+    <p id="postgres-warning-banner" style="display: none; margin-top: 12px; padding: 8px 12px; background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; border-radius: 8px; font-size: 12px; max-width: 420px; text-align: center;"></p>
 </div>
 <div id="sidebar">
     <div id="sidebar-header" style="display: flex; justify-content: space-between; align-items: center; padding: 10px 15px;">
@@ -469,6 +470,15 @@
                 hint.innerText = 'Gerando QR Code automaticamente, aguarde alguns segundos...' + (detail ? ` (${detail})` : '');
             } else {
                 hint.innerText = '';
+            }
+        }
+        const pgWarn = document.getElementById('postgres-warning-banner');
+        if (pgWarn) {
+            if (data?.postgresWarning && status !== 'CONECTADO') {
+                pgWarn.style.display = 'block';
+                pgWarn.innerText = '⚠️ Banco PostgreSQL no Render recusou conexão (' + data.postgresWarning + '). Operando em sessão local temporária; corrija a DATABASE_URL no Render para manter o pareamento após reinícios.';
+            } else {
+                pgWarn.style.display = 'none';
             }
         }
     });
